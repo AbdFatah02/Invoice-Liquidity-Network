@@ -302,3 +302,20 @@ A: Not automatically. If you remove a `sync:*` label, future syncs don't happen,
 
 **Q: What happens if I sync the same issue twice?**  
 A: Each label event creates a new issue. Avoid re-adding the same label to prevent duplicates. If this happens, close the duplicate and add a comment linking the issues.
+
+---
+
+## Cross-Repo Release Compatibility Matrix
+
+`docs/version-manifest.json` and `docs/cross-repo-dependencies.md` record the canonical contract and SDK versions, while `sdk/package.json`, `packages/indexer/package.json`, and `notifications/package.json` hold the monorepo package versions. Use `node scripts/check-release-compatibility.mjs` to validate that the current versions match an approved row below before cutting a coordinated release.
+
+| Contract | SDK | Indexer | Notifications | Frontend |
+| --- | --- | --- | --- | --- |
+| `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` | `0.1.0` |
+
+### Failure Modes & Operational Behavior
+
+- **Normal**: `node scripts/check-release-compatibility.mjs` reads `docs/version-manifest.json`, `sdk/package.json`, `packages/indexer/package.json`, and `notifications/package.json` and exits `0` when a matching row exists.
+- **Failed / Stale**: If a contract or package version is bumped without updating the matrix, the script exits `1` and prints the mismatched version tuple so stale compatibility claims cannot ship silently.
+- **Repeated / Interrupted**: Re-running `check-release-compatibility.mjs` is read-only and idempotent; if `coordinate-release.yml` is interrupted mid-tag, re-running the check verifies whether the main repo versions and matrix still align before resuming.
+- **Residual Risk & Maintainer Decision**: `ILN-Smart-Contract` and `ILN-Frontend` live in separate repositories; maintainers must verify external tag alignment during `coordinate-release.yml` since local checks only inspect files in this monorepo.

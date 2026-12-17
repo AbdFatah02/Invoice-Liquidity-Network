@@ -128,31 +128,128 @@ describe('ILNEventIndexer', () => {
       expect(result).toHaveLength(3);
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
+
+    it('terminates on self-referential next link with bounded fetch count', async () => {
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            _embedded: { records: [makeRawEvent({ tx_hash: 'tx1' })] },
+            _links: {
+              self: { href: 'https://horizon.stellar.org/contracts/CTEST/events?cursor=1' },
+              next: { href: 'https://horizon.stellar.org/contracts/CTEST/events?cursor=1' },
+            },
+          }),
+      });
+
+      const client = new HorizonClient('https://horizon.stellar.org', 200, 5000, fetchMock);
+      const yielded: RawHorizonEvent[][] = [];
+
+      await expect(
+        (async () => {
+          for await (const page of client.paginateAll(
+            'https://horizon.stellar.org/contracts/CTEST/events?cursor=1',
+          )) {
+            yielded.push(page);
+          }
+        })(),
+      ).rejects.toThrow(/pagination loop detected/i);
+
+      expect(yielded).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('terminates on a two-URL cycle (A -> B -> A) and starts fresh on a new invocation', async () => {
+      const urlA = 'https://horizon.stellar.org/contracts/CTEST/events?cursor=A';
+      const urlB = 'https://horizon.stellar.org/contracts/CTEST/events?cursor=B';
+
+      const fetchMock = jest.fn().mockImplementation((url: string) =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              _embedded: { records: [makeRawEvent({ tx_hash: url === urlA ? 'txA' : 'txB' })] },
+              _links: {
+                self: { href: url },
+                next: { href: url === urlA ? urlB : urlA },
+              },
+            }),
+        }),
+      );
+
+      const client = new HorizonClient('https://horizon.stellar.org', 200, 5000, fetchMock);
+      const yielded: RawHorizonEvent[][] = [];
+
+      await expect(
+        (async () => {
+          for await (const page of client.paginateAll(urlA)) {
+            yielded.push(page);
+          }
+        })(),
+      ).rejects.toThrow(/pagination loop detected/i);
+
+      expect(yielded).toHaveLength(2);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // New invocation starts with an empty visited set
+      const singlePageFetch = mockFetch([[makeRawEvent({ tx_hash: 'tx-fresh' })]]);
+      const freshClient = new HorizonClient(
+        'https://horizon.stellar.org',
+        200,
+        5000,
+        singlePageFetch,
+      );
+      const freshPages: RawHorizonEvent[][] = [];
+      for await (const page of freshClient.paginateAll(urlA)) {
+        freshPages.push(page);
+      }
+      expect(freshPages).toHaveLength(1);
+      expect(freshPages[0][0].tx_hash).toBe('tx-fresh');
+    });
   });
 
   // ── getEventsForAddress ──────────────────────────────────────────────────
 
   describe('getEventsForAddress', () => {
-    it('returns all events for an address when no type filter given', async () => {
+    it('queries contract events endpoint and returns only matching address events', async () => {
       const events = [
-        makeRawEvent({ type: 'InvoiceCreated', tx_hash: 'tx1' }),
-        makeRawEvent({ type: 'LiquidityAdded', tx_hash: 'tx2' }),
+        makeRawEvent({ type: 'InvoiceCreated', topics: ['inv-1', 'GADDR123'], tx_hash: 'tx1' }),
+        makeRawEvent({ type: 'LiquidityAdded', topics: ['inv-2', 'GOTHER'], tx_hash: 'tx2' }),
+        makeRawEvent({ type: 'InvoiceRepaid', topics: ['inv-3', 'GADDR123'], tx_hash: 'tx3' }),
       ];
 
-      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, mockFetch([events]));
+      const fetchMock = mockFetch([events]);
+      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, fetchMock);
       const result = await indexer.getEventsForAddress('GADDR123');
 
+      expect(fetchMock.mock.calls[0][0]).toContain(`/contracts/${CONTRACT_ID}/events`);
       expect(result).toHaveLength(2);
+      expect(result.map((e) => e.txHash)).toEqual(['tx1', 'tx3']);
     });
 
-    it('filters by event type when types array is provided', async () => {
-      const events = [
-        makeRawEvent({ type: 'InvoiceCreated', tx_hash: 'tx1' }),
-        makeRawEvent({ type: 'LiquidityAdded', tx_hash: 'tx2' }),
-        makeRawEvent({ type: 'InvoiceRepaid', tx_hash: 'tx3' }),
+    it('ignores non-event transaction records instead of fabricating unknown events', async () => {
+      const txLikeRecords = [
+        { id: 'tx-record-1', source_account: 'GADDR123', successful: true },
+      ] as unknown as RawHorizonEvent[];
+
+      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, mockFetch([txLikeRecords]));
+      const result = await indexer.getEventsForAddress('GADDR123');
+
+      expect(result).toEqual([]);
+    });
+
+    it('filters by event type across multiple pages when types array is provided', async () => {
+      const page1 = [
+        makeRawEvent({ type: 'InvoiceCreated', topics: ['inv-1', 'GADDR123'], tx_hash: 'tx1' }),
+        makeRawEvent({ type: 'LiquidityAdded', topics: ['inv-2', 'GADDR123'], tx_hash: 'tx2' }),
+      ];
+      const page2 = [
+        makeRawEvent({ type: 'InvoiceRepaid', topics: ['inv-3', 'GADDR123'], tx_hash: 'tx3' }),
       ];
 
-      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, mockFetch([events]));
+      const indexer = new ILNEventIndexer(CONTRACT_ID, {}, mockFetch([page1, page2]));
       const result = await indexer.getEventsForAddress('GADDR123', [
         'InvoiceCreated',
         'InvoiceRepaid',

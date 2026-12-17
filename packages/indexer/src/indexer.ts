@@ -75,12 +75,23 @@ export class ILNEventIndexer {
     address: string,
     types?: ILNEventType[]
   ): Promise<ParsedHorizonEvent[]> {
-    const startUrl = this.client.accountTransactionsUrl(address);
+    const startUrl = this.client.contractEventsUrl(this.contractId);
     const events: ParsedHorizonEvent[] = [];
 
     for await (const records of this.client.paginateAll(startUrl)) {
       for (const raw of records) {
+        if (
+          !raw ||
+          typeof raw !== 'object' ||
+          typeof raw.type !== 'string' ||
+          !Array.isArray(raw.topics)
+        ) {
+          continue;
+        }
         const event = parseContractEvent(raw);
+        if (!event.topics.includes(address)) {
+          continue;
+        }
         if (!types || types.includes(event.type)) {
           events.push(event);
         }

@@ -147,14 +147,30 @@ export class HorizonClient {
     }
   }
 
+  private canonicalizeUrl(rawUrl: string): string {
+    try {
+      return new URL(rawUrl, this.baseUrl).toString();
+    } catch {
+      return rawUrl;
+    }
+  }
+
   /**
    * Fetch ALL pages from a starting URL, yielding records page by page.
    * Stops when a page returns 0 records or there is no `next` link.
+   * Throws an Error if Horizon repeats a previously visited page URL.
    */
   async *paginateAll(startUrl: string): AsyncGenerator<RawHorizonEvent[]> {
     let url: string | undefined = startUrl;
+    const visited = new Set<string>();
 
     while (url) {
+      const canonical = this.canonicalizeUrl(url);
+      if (visited.has(canonical)) {
+        throw new Error(`Horizon pagination loop detected: repeated next URL "${url}"`);
+      }
+      visited.add(canonical);
+
       const page = await this.fetchPage(url);
       const records = page._embedded?.records ?? [];
 
@@ -192,28 +208,72 @@ export class HorizonClient {
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
+        const MAX_FRAME_BYTES = 1024 * 1024;
         let buffer = '';
+        let dataLines: string[] = [];
+        let frameBytes = 0;
+
+        const flushFrame = () => {
+          if (dataLines.length === 0) return;
+          const payload = dataLines.join('\n').trim();
+          dataLines = [];
+          frameBytes = 0;
+          if (payload === '' || payload === '"hello"') return;
+          try {
+            const event = JSON.parse(payload) as RawHorizonEvent;
+            onEvent(event);
+          } catch {
+            // skip malformed SSE frames
+          }
+        };
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+          if (line === '') {
+            flushFrame();
+            return;
+          }
+          if (line.startsWith(':')) {
+            return;
+          }
+          if (line.startsWith('data:')) {
+            const rawValue = line.slice(5);
+            const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+            frameBytes += value.length;
+            if (frameBytes > MAX_FRAME_BYTES) {
+              dataLines = [];
+              frameBytes = 0;
+              throw new Error('SSE frame exceeded maximum buffer size');
+            }
+            dataLines.push(value);
+          }
+        };
 
         // eslint-disable-next-line no-constant-condition -- reads until the stream signals done
         while (true) {
+          if (controller.signal.aborted) {
+            buffer = '';
+            dataLines = [];
+            frameBytes = 0;
+            break;
+          }
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.length > 0) {
+              processLine(buffer);
+              buffer = '';
+            }
+            flushFrame();
+            break;
+          }
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() ?? '';
 
           for (const line of lines) {
-            if (line.startsWith('data:')) {
-              const data = line.slice(5).trim();
-              if (data === '' || data === '"hello"') continue;
-              try {
-                const event = JSON.parse(data) as RawHorizonEvent;
-                onEvent(event);
-              } catch {
-                // skip malformed SSE frames
-              }
-            }
+            processLine(line);
           }
         }
       })
