@@ -1,5 +1,5 @@
 import { RawHorizonEvent } from './parse';
-import { TimeoutError } from './errors';
+import { HorizonHttpError, HorizonPageValidationError, TimeoutError } from './errors';
 
 export interface HorizonPage {
   _embedded: {
@@ -52,6 +52,76 @@ export class HorizonClient {
     return `${this.baseUrl}/accounts/${address}/transactions?${params}`;
   }
 
+  private sanitizeEndpointLabel(rawUrl: string): string {
+    try {
+      const parsed = new URL(rawUrl, this.baseUrl);
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return rawUrl.split('?')[0] ?? rawUrl;
+    }
+  }
+
+  private parseRetryAfterHeader(
+    headerValue: string | null | undefined,
+    nowMs = Date.now()
+  ): number | undefined {
+    if (!headerValue) return undefined;
+    const trimmed = headerValue.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+$/.test(trimmed)) {
+      const seconds = Number(trimmed);
+      return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (!Number.isFinite(parsedMs)) return undefined;
+    return Math.max(0, Math.ceil((parsedMs - nowMs) / 1000));
+  }
+
+  private validateHorizonPage(data: unknown): HorizonPage {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new HorizonPageValidationError('root', 'expected a JSON object');
+    }
+
+    const page = data as Record<string, unknown>;
+
+    if (page._embedded !== undefined) {
+      if (!page._embedded || typeof page._embedded !== 'object' || Array.isArray(page._embedded)) {
+        throw new HorizonPageValidationError('_embedded', 'expected an object');
+      }
+      const embedded = page._embedded as Record<string, unknown>;
+      if (embedded.records !== undefined && !Array.isArray(embedded.records)) {
+        throw new HorizonPageValidationError('_embedded.records', 'expected an array');
+      }
+    }
+
+    if (page._links !== undefined) {
+      if (!page._links || typeof page._links !== 'object' || Array.isArray(page._links)) {
+        throw new HorizonPageValidationError('_links', 'expected an object');
+      }
+      const links = page._links as Record<string, unknown>;
+      if (links.next !== undefined) {
+        if (!links.next || typeof links.next !== 'object' || Array.isArray(links.next)) {
+          throw new HorizonPageValidationError('_links.next', 'expected an object');
+        }
+        const nextHref = (links.next as Record<string, unknown>).href;
+        if (typeof nextHref !== 'string' || nextHref.length === 0) {
+          throw new HorizonPageValidationError('_links.next.href', 'expected a non-empty string');
+        }
+      }
+      if (links.self !== undefined) {
+        if (!links.self || typeof links.self !== 'object' || Array.isArray(links.self)) {
+          throw new HorizonPageValidationError('_links.self', 'expected an object');
+        }
+        const selfHref = (links.self as Record<string, unknown>).href;
+        if (typeof selfHref !== 'string') {
+          throw new HorizonPageValidationError('_links.self.href', 'expected a string');
+        }
+      }
+    }
+
+    return data as HorizonPage;
+  }
+
   /** Fetch a single page from any Horizon URL */
   async fetchPage(url: string): Promise<HorizonPage> {
     const controller = new AbortController();
@@ -60,9 +130,13 @@ export class HorizonClient {
     try {
       const res = await this.fetchFn(url, { signal: controller.signal });
       if (!res.ok) {
-        throw new Error(`Horizon responded with HTTP ${res.status}: ${url}`);
+        const retryAfterSeconds = this.parseRetryAfterHeader(res.headers?.get?.('retry-after'));
+        throw new HorizonHttpError(res.status, this.sanitizeEndpointLabel(url), {
+          retryAfterSeconds,
+        });
       }
-      return (await res.json()) as HorizonPage;
+      const data: unknown = await res.json();
+      return this.validateHorizonPage(data);
     } catch (error) {
       if (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError') {
         throw new TimeoutError('Horizon fetchPage', this.timeoutMs);

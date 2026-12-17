@@ -96,7 +96,26 @@ export class ILNEventIndexer {
    * @param timestamp  Unix epoch seconds (or ISO-8601 string)
    */
   async getEventsSince(timestamp: number | string): Promise<ParsedHorizonEvent[]> {
-    const cutoff = typeof timestamp === 'number' ? new Date(timestamp * 1000) : new Date(timestamp);
+    let cutoff: Date;
+    if (typeof timestamp === 'number') {
+      if (!Number.isFinite(timestamp)) {
+        throw new RangeError('Invalid timestamp: expected a finite Unix epoch number in seconds.');
+      }
+      cutoff = new Date(timestamp * 1000);
+    } else if (typeof timestamp === 'string') {
+      if (timestamp.trim() === '') {
+        throw new RangeError('Invalid timestamp: expected a non-empty ISO-8601 date string.');
+      }
+      cutoff = new Date(timestamp);
+    } else {
+      throw new RangeError('Invalid timestamp: expected a number or ISO-8601 string.');
+    }
+
+    if (Number.isNaN(cutoff.getTime())) {
+      throw new RangeError(
+        `Invalid timestamp: "${String(timestamp)}" could not be parsed as a valid date.`
+      );
+    }
 
     const all = await this._fetchAllContractEvents();
     return all.filter((e) => new Date(e.ledgerClosedAt) >= cutoff);
@@ -122,15 +141,31 @@ export class ILNEventIndexer {
    */
   subscribe(callback: EventCallback, onError?: (err: Error) => void): SubscriptionHandle {
     const streamUrl = this.client.contractEventsUrl(this.contractId);
+    let closed = false;
 
     const abortController = this.client.openStream(
       streamUrl,
       (raw: RawHorizonEvent) => {
+        if (closed) return;
+
+        let event: ParsedHorizonEvent;
         try {
-          const event = parseContractEvent(raw);
-          void callback(event);
+          event = parseContractEvent(raw);
         } catch (err) {
           onError?.(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+
+        try {
+          Promise.resolve(callback(event)).catch((err) => {
+            if (!closed) {
+              onError?.(err instanceof Error ? err : new Error(String(err)));
+            }
+          });
+        } catch (err) {
+          if (!closed) {
+            onError?.(err instanceof Error ? err : new Error(String(err)));
+          }
         }
       },
       onError
@@ -138,6 +173,7 @@ export class ILNEventIndexer {
 
     return {
       close() {
+        closed = true;
         abortController.abort();
       },
     };
