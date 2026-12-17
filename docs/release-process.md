@@ -385,3 +385,14 @@ they resolve from the workspace instead.
 2. Confirm the npm automation token used in CI has `2FA-required` publish access.
 3. Review the unpublished-but-referenced table above and reserve any new names
    before they appear in a public release.
+
+---
+
+## Release Evidence Completeness
+
+Before promoting a coordinated release across `contract`, `sdk`, `indexer`, `notifications`, and `frontend`, maintainers must verify a complete evidence JSON payload with `node scripts/check-release-evidence.mjs <evidence.json>`:
+
+- **Required components**: `contract`, `sdk`, `indexer`, `notifications`, `frontend`, each with `version`, `testStatus: "passed"`, and a non-stale `verifiedAt` ISO-8601 timestamp (within 14 days by default).
+- **Maintainer approval**: `approvedBy` must be non-empty.
+- **Failure / Stale / Interrupted behavior**: Missing components, failed test statuses, stale `verifiedAt` timestamps, or version mismatches fail validation with exit code `1` and list every invalid field. Re-running is idempotent and read-only.
+- **Residual Risk**: External repo CI results (`ILN-Smart-Contract`, `ILN-Frontend`) are attested by the maintainer assembling the evidence file; automated cross-repo API polling remains scoped to `coordinate-release.yml`.
